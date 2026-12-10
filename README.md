@@ -104,9 +104,10 @@ Keep `cf-neo4j-private.pem` outside the repo (never commit it).
 1. Create a new CloudFront distribution with your private S3 bucket as the origin domain.
 2. Under **Origin access**, select **Origin access control settings (recommended)** and create an OAC with **Sign requests** enabled.
 3. Under **Viewer**, set **Restrict viewer access** to **Yes**, select **Trusted key groups**, and attach the key group you created.
-4. After creating the distribution, copy the S3 bucket policy statement CloudFront generates and paste it into your S3 bucket's permissions so only that CloudFront distribution can read objects from it.
+4. Under **Cache key and origin requests**, choose the **`CachingDisabled`** managed cache policy. CloudFront's default caching ignores signed-URL query parameters, so overwriting the same S3 key (`dev/bird_nodes.csv`) could otherwise serve stale CSVs from edge cache.
+5. After creating the distribution, copy the S3 bucket policy statement CloudFront generates and paste it into your S3 bucket's permissions so only that CloudFront distribution can read objects from it.
 
-If the distribution already exists and you are onboarding another developer, skip step 3 and just add their key group to the distribution's behavior under **Behaviors** > **Edit** > **Restrict viewer access**.
+If the distribution already exists and you are onboarding another developer, skip step 3 after attaching their public key to the existing key group (or, if they created a separate key group, add it under **Behaviors** > **Edit** > **Restrict viewer access**).
 
 ### 4. Configure `.env` and run against Aura
 
@@ -141,7 +142,7 @@ Pass `-y` / `--yes` to skip the interactive confirmation prompt (useful in CI or
 
 ## Testing the signed-URL flow locally (no AWS account required)
 
-If you want to exercise the full S3 upload and CloudFront RSA-SHA1 signed-URL flow locally before wiring up AWS, `docker-compose.yml` includes an optional `local-aws` profile. It adds [`motoserver/moto`](https://github.com/getmoto/moto) as a local S3 endpoint and [`local_aws/cf_proxy.py`](./local_aws/cf_proxy.py), a small HTTP proxy that verifies CloudFront canned-policy RSA-SHA1 signatures against your local public key (returning `403` for unsigned, expired, or tampered requests) and streams the CSV from local S3 to Neo4j.
+If you want to exercise the full S3 upload and CloudFront RSA-SHA1 signed-URL flow locally before wiring up AWS, `docker-compose.yml` includes an optional `local-aws` profile. It adds [`motoserver/moto`](https://github.com/getmoto/moto) as a local S3 endpoint and [`local_aws/cf_proxy.py`](./local_aws/cf_proxy.py), a small HTTP proxy that verifies CloudFront canned-policy RSA-SHA1 signatures against your local public key (returning `403` for unsigned, expired, or tampered requests) and fetches the CSV from local S3 for Neo4j.
 
 1. Generate a local test keypair:
    ```bash
@@ -221,13 +222,14 @@ A few things to account for before going event-driven:
 
 - **Load order:** nodes have to finish loading before relationship CSVs can `MATCH` them. If a pipeline drops several files at once, trigger the Lambda off a single manifest or `_ready` file written last, or orchestrate the sequence with Step Functions.
 - **15-minute Lambda timeout:** fine for moderate graphs, and it lines up with a 15-minute signed URL TTL. For much larger loads, trigger an ECS Fargate task via EventBridge instead.
-- **At-least-once delivery:** S3 notifications can fire more than once for the same object. `MERGE` with uniqueness constraints makes incremental loads safe to retry, while a full delete-and-reload needs batch coordination so two triggers don't clobber each other.
+- **At-least-once delivery:** S3 notifications can fire more than once for the same object. `MERGE` with node uniqueness constraints makes sequential retries safe, though relationships do not have a uniqueness constraint in Community Edition, so use a concurrency lock or deduplication so two triggers do not run at the same time.
 
 ## Notes and caveats
 
 - **CloudFront signing requires SHA-1.** `cloudfront.py` signs URLs using RSA PKCS#1 v1.5 with `hashes.SHA1()`, which is what CloudFront expects for canned signed URL policies.
-- **No signed URLs in logs.** The loader logs the filename or S3 key, not the full signed URL, so live signatures do not end up in terminal or CI logs.
-- **URL signing happens per file.** Each CSV gets signed right before its `LOAD CSV` query executes rather than all upfront, so an earlier long-running load does not cause a later file's signed URL to expire.
+- **Disable CloudFront caching for mutable CSV keys.** Set the distribution behavior's cache policy to `CachingDisabled` (or write each upload to a unique S3 prefix) so reloads never read a stale cached CSV after overwriting a key in place.
+- **No signed URLs in logs or tracebacks.** The loader logs only the filename or S3 key, and wraps Neo4j `LOAD CSV` failures in `GraphLoadError` (stripping the raw signed URL from Neo4j's error message) so live signatures do not end up in terminal or CI logs.
+- **Upload and verify before deleting.** All CSVs are uploaded (or verified in S3 with `head_object` under `--skip-upload`) before `02_delete_env.cypher` runs, while each CloudFront URL is still signed right before its own `LOAD CSV` query so earlier loads cannot expire later URLs.
 - **Non-atomic reload.** `02_delete_env.cypher` deletes the target `env` before reloading nodes and relationships. If your application queries Neo4j directly without a cache in front, keep that brief empty window in mind.
 - **Why CloudFront instead of S3 presigned URLs?** S3 presigned URLs (`s3.generate_presigned_url`) are simpler to set up and work well if you do not need separate key management. CloudFront + OAC is heavier upfront, but decouples URL signing from short-lived IAM/STS sessions, gives you per-developer revocable keypairs, and supports custom policies like IP restrictions if you need them later.
 
@@ -235,5 +237,6 @@ A few things to account for before going event-driven:
 
 ```bash
 uv run pytest
-uv run ruff check src tests
+uv run ruff check src local_aws tests
+uv run mypy
 ```

@@ -4,12 +4,18 @@ import logging
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
+from neo4j.exceptions import ClientError as Neo4jClientError
+
 from neo4j_aura_private_csv.config import Settings
 from neo4j_aura_private_csv.loader import (
+    ALLOWED_NODE_KINDS,
+    ALLOWED_RELATIONSHIPS,
     DEFAULT_CYPHER_DIR,
     DEFAULT_DATA_DIR,
+    GraphLoadError,
     load_graph,
-    resolve_csv_targets,
+    prepare_csv_sources,
 )
 
 
@@ -51,9 +57,19 @@ def _remote_settings(tmp_path: Path) -> Settings:
     )
 
 
-def test_local_load_uses_file_urls_as_cypher_parameters() -> None:
+def _mock_session() -> MagicMock:
+    session = MagicMock()
+    summary = MagicMock()
+    summary.counters.nodes_created = 21
+    summary.counters.nodes_deleted = 0
+    summary.counters.relationships_created = 10
+    session.run.return_value.consume.return_value = summary
+    return session
+
+
+def test_local_load_uses_file_urls_and_passes_allowlists() -> None:
     settings = _local_settings()
-    nodes_target, rel_targets = resolve_csv_targets(
+    nodes_source, rel_sources = prepare_csv_sources(
         settings=settings,
         data_dir=DEFAULT_DATA_DIR,
         nodes_filename="bird_nodes.csv",
@@ -61,13 +77,13 @@ def test_local_load_uses_file_urls_as_cypher_parameters() -> None:
         skip_upload=False,
     )
 
-    session = MagicMock()
+    session = _mock_session()
     load_graph(
         session=session,
         settings=settings,
         cypher_dir=DEFAULT_CYPHER_DIR,
-        nodes_target=nodes_target,
-        relationship_targets=rel_targets,
+        nodes_source=nodes_source,
+        relationship_sources=rel_sources,
         min_confidence=85,
     )
 
@@ -76,7 +92,11 @@ def test_local_load_uses_file_urls_as_cypher_parameters() -> None:
 
     nodes_call = session.run.call_args_list[2]
     assert "FROM $csv_url AS row" in nodes_call.args[0]
-    assert nodes_call.kwargs == {"csv_url": "file:///bird_nodes.csv", "env": "local"}
+    assert nodes_call.kwargs == {
+        "csv_url": "file:///bird_nodes.csv",
+        "env": "local",
+        "allowed_kinds": list(ALLOWED_NODE_KINDS),
+    }
 
     rel_calls = session.run.call_args_list[3:]
     assert [c.kwargs["csv_url"] for c in rel_calls] == [
@@ -84,10 +104,59 @@ def test_local_load_uses_file_urls_as_cypher_parameters() -> None:
         "file:///relationships_taxonomy.csv",
     ]
     assert all(c.kwargs["min_confidence"] == 85 for c in rel_calls)
+    assert all(
+        c.kwargs["allowed_relationships"] == list(ALLOWED_RELATIONSHIPS) for c in rel_calls
+    )
 
 
-def test_remote_skip_upload_signs_existing_s3_keys_without_logging_signature(
-    tmp_path: Path, caplog
+def test_remote_upload_happens_before_delete_and_signs_uploaded_keys(tmp_path: Path) -> None:
+    settings = _remote_settings(tmp_path)
+    provider = MagicMock()
+    provider.upload_csv.side_effect = lambda p: f"staging/{p.name}"
+    provider.sign_s3_key.side_effect = (
+        lambda key: f"https://d111111abcdef8.cloudfront.net/{key}?Signature=LIVE_SIG"
+    )
+
+    nodes_source, rel_sources = prepare_csv_sources(
+        settings=settings,
+        data_dir=DEFAULT_DATA_DIR,
+        nodes_filename="bird_nodes.csv",
+        relationships_pattern="relationships_*.csv",
+        skip_upload=False,
+        provider=provider,
+    )
+
+    # CloudFront domain resolved and all 3 CSVs uploaded before load_graph ever runs delete.
+    provider.get_distribution_domain.assert_called_once_with()
+    assert provider.upload_csv.call_count == 3
+    assert provider.sign_s3_key.call_count == 0
+    assert nodes_source == "staging/bird_nodes.csv"
+    assert rel_sources == [
+        "staging/relationships_habitat.csv",
+        "staging/relationships_taxonomy.csv",
+    ]
+
+    session = _mock_session()
+    load_graph(
+        session=session,
+        settings=settings,
+        cypher_dir=DEFAULT_CYPHER_DIR,
+        nodes_source=nodes_source,
+        relationship_sources=rel_sources,
+        provider=provider,
+    )
+
+    assert provider.sign_s3_key.call_count == 3
+    signed_keys = [c.args[0] for c in provider.sign_s3_key.call_args_list]
+    assert signed_keys == [
+        "staging/bird_nodes.csv",
+        "staging/relationships_habitat.csv",
+        "staging/relationships_taxonomy.csv",
+    ]
+
+
+def test_remote_skip_upload_verifies_nodes_object_and_hides_signature_in_logs(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     settings = _remote_settings(tmp_path)
     provider = MagicMock()
@@ -97,7 +166,7 @@ def test_remote_skip_upload_signs_existing_s3_keys_without_logging_signature(
         lambda key: f"https://d111111abcdef8.cloudfront.net/{key}?Signature=SUPER_SECRET_SIG"
     )
 
-    nodes_target, rel_targets = resolve_csv_targets(
+    nodes_source, rel_sources = prepare_csv_sources(
         settings=settings,
         data_dir=DEFAULT_DATA_DIR,
         nodes_filename="bird_nodes.csv",
@@ -106,24 +175,77 @@ def test_remote_skip_upload_signs_existing_s3_keys_without_logging_signature(
         provider=provider,
     )
 
-    session = MagicMock()
+    provider.ensure_object_exists.assert_called_once_with("staging/bird_nodes.csv")
+    provider.upload_csv.assert_not_called()
+
+    session = _mock_session()
     with caplog.at_level(logging.INFO):
         load_graph(
             session=session,
             settings=settings,
             cypher_dir=DEFAULT_CYPHER_DIR,
-            nodes_target=nodes_target,
-            relationship_targets=rel_targets,
+            nodes_source=nodes_source,
+            relationship_sources=rel_sources,
+            provider=provider,
+        )
+
+    assert provider.sign_s3_key.call_count == 2
+    assert "SUPER_SECRET_SIG" not in caplog.text
+
+
+def test_zero_matching_relationships_fails_before_delete(tmp_path: Path) -> None:
+    settings = _remote_settings(tmp_path)
+    provider = MagicMock()
+    provider.s3_key_for.return_value = "staging/bird_nodes.csv"
+    provider.list_s3_csv_keys.return_value = []
+
+    with pytest.raises(FileNotFoundError, match="No S3 relationship CSVs matching"):
+        prepare_csv_sources(
+            settings=settings,
+            data_dir=DEFAULT_DATA_DIR,
+            nodes_filename="bird_nodes.csv",
+            relationships_pattern="relationships_*.csv",
             skip_upload=True,
             provider=provider,
         )
 
-    provider.upload_csv.assert_not_called()
-    assert provider.sign_s3_key.call_count == 2
-    assert "SUPER_SECRET_SIG" not in caplog.text
 
-    nodes_call = session.run.call_args_list[2]
-    assert nodes_call.kwargs["csv_url"].startswith(
-        "https://d111111abcdef8.cloudfront.net/staging/bird_nodes.csv?Signature="
+def test_neo4j_error_redacts_signed_url_from_exception(tmp_path: Path) -> None:
+    settings = _remote_settings(tmp_path)
+    provider = MagicMock()
+    provider.sign_s3_key.return_value = (
+        "https://d111111abcdef8.cloudfront.net/staging/bird_nodes.csv?Signature=SUPER_SECRET_SIG"
     )
-    assert nodes_call.kwargs["env"] == "staging"
+
+    session = _mock_session()
+    leaked_error = Neo4jClientError._hydrate_neo4j(
+        code="Neo.ClientError.Statement.ExternalResourceFailed",
+        message=(
+            "Couldn't load the external resource at: "
+            "https://d111111abcdef8.cloudfront.net/staging/bird_nodes.csv?Signature=SUPER_SECRET_SIG"
+        ),
+    )
+
+    default_result: MagicMock = session.run.return_value
+
+    def run_side_effect(query: str, **kwargs: object) -> MagicMock:
+        if "03_load" in query or "allowed_kinds" in kwargs:
+            raise leaked_error
+        return default_result
+
+    session.run.side_effect = run_side_effect
+
+    with pytest.raises(GraphLoadError) as exc_info:
+        load_graph(
+            session=session,
+            settings=settings,
+            cypher_dir=DEFAULT_CYPHER_DIR,
+            nodes_source="staging/bird_nodes.csv",
+            relationship_sources=["staging/relationships_taxonomy.csv"],
+            provider=provider,
+        )
+
+    assert "staging/bird_nodes.csv" in str(exc_info.value)
+    assert "ExternalResourceFailed" in str(exc_info.value)
+    assert "SUPER_SECRET_SIG" not in str(exc_info.value)
+    assert exc_info.value.__cause__ is None

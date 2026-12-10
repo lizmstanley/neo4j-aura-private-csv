@@ -24,7 +24,6 @@ on:
         default: "80"
 
 permissions:
-  id-token: write
   contents: read
 
 concurrency:
@@ -34,22 +33,28 @@ concurrency:
 jobs:
   load-graph:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     environment: ${{ inputs.env }}
+    permissions:
+      contents: read
+      id-token: write
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
 
       - name: Install dependencies
-        run: uv sync --frozen
+        run: uv sync --locked
 
       - name: Configure AWS credentials (OIDC)
         # Skip OIDC when testing locally with nektos/act.
         if: ${{ !env.ACT }}
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ vars.AWS_DEFAULT_REGION }}
@@ -61,11 +66,19 @@ jobs:
           LOCAL_AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           LOCAL_AWS_ENDPOINT_URL: ${{ vars.AWS_ENDPOINT_URL }}
         run: |
-          echo "AWS_ACCESS_KEY_ID=${LOCAL_AWS_ACCESS_KEY_ID:-test}" >> "$GITHUB_ENV"
-          echo "AWS_SECRET_ACCESS_KEY=${LOCAL_AWS_SECRET_ACCESS_KEY:-test}" >> "$GITHUB_ENV"
-          if [ -n "$LOCAL_AWS_ENDPOINT_URL" ]; then
-            echo "AWS_ENDPOINT_URL=${LOCAL_AWS_ENDPOINT_URL}" >> "$GITHUB_ENV"
-          fi
+          {
+            echo "AWS_ACCESS_KEY_ID<<EOF_ACT_KEY"
+            printf '%s\n' "${LOCAL_AWS_ACCESS_KEY_ID:-test}"
+            echo "EOF_ACT_KEY"
+            echo "AWS_SECRET_ACCESS_KEY<<EOF_ACT_SECRET"
+            printf '%s\n' "${LOCAL_AWS_SECRET_ACCESS_KEY:-test}"
+            echo "EOF_ACT_SECRET"
+            if [ -n "$LOCAL_AWS_ENDPOINT_URL" ]; then
+              echo "AWS_ENDPOINT_URL<<EOF_ACT_ENDPOINT"
+              printf '%s\n' "$LOCAL_AWS_ENDPOINT_URL"
+              echo "EOF_ACT_ENDPOINT"
+            fi
+          } >> "$GITHUB_ENV"
 
       - name: Write CloudFront signing key
         env:
@@ -81,7 +94,7 @@ jobs:
           NEO4J_USERNAME: ${{ secrets.NEO4J_USERNAME }}
           NEO4J_PASSWORD: ${{ secrets.NEO4J_PASSWORD }}
           NEO4J_DATABASE: ${{ vars.NEO4J_DATABASE || 'neo4j' }}
-          AWS_DEFAULT_REGION: ${{ vars.AWS_DEFAULT_REGION }}
+          AWS_DEFAULT_REGION: ${{ vars.AWS_DEFAULT_REGION || 'us-east-1' }}
           NEO4J_S3_BUCKET: ${{ vars.NEO4J_S3_BUCKET }}
           NEO4J_CLOUDFRONT_PUBLIC_KEY_ID: ${{ secrets.NEO4J_CLOUDFRONT_PUBLIC_KEY_ID }}
           NEO4J_CLOUDFRONT_DOMAIN: ${{ vars.NEO4J_CLOUDFRONT_DOMAIN }}

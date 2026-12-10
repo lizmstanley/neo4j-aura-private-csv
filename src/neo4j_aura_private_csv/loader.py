@@ -4,9 +4,10 @@ import argparse
 import logging
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from neo4j import GraphDatabase
+from neo4j.exceptions import Neo4jError
 
 from neo4j_aura_private_csv.cloudfront import CloudFrontCsvProvider
 from neo4j_aura_private_csv.config import Settings
@@ -16,7 +17,54 @@ logger = logging.getLogger(__name__)
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DATA_DIR = PROJECT_ROOT / "data"
 DEFAULT_CYPHER_DIR = PROJECT_ROOT / "cypher"
-DEFAULT_NODE_KINDS = ("Species", "HistoricalName", "Family", "Region")
+ALLOWED_NODE_KINDS = ("Species", "HistoricalName", "Family", "Region")
+ALLOWED_RELATIONSHIPS = ("RENAMED_TO", "LUMPED_INTO", "IN_FAMILY", "FOUND_IN")
+
+
+class SummaryCountersProtocol(Protocol):
+    @property
+    def nodes_created(self) -> int: ...
+    @property
+    def nodes_deleted(self) -> int: ...
+    @property
+    def relationships_created(self) -> int: ...
+
+
+class ResultSummaryProtocol(Protocol):
+    @property
+    def counters(self) -> SummaryCountersProtocol: ...
+
+
+class Neo4jResultProtocol(Protocol):
+    def consume(self) -> ResultSummaryProtocol: ...
+
+
+class Neo4jSessionProtocol(Protocol):
+    def run(
+        self, query: str, parameters: dict[str, Any] | None = None, **kwargs: Any
+    ) -> Neo4jResultProtocol: ...
+
+
+class CsvProviderProtocol(Protocol):
+    def get_distribution_domain(self) -> str: ...
+    def s3_key_for(self, filename: str) -> str: ...
+    def upload_csv(self, local_path: Path) -> str: ...
+    def ensure_object_exists(self, s3_key: str) -> None: ...
+    def list_s3_csv_keys(self, filename_pattern: str) -> list[str]: ...
+    def sign_s3_key(self, s3_key: str) -> str: ...
+
+
+class GraphLoadError(RuntimeError):
+    """Raised when Neo4j fails to load a CSV, without exposing signed URLs in logs."""
+
+    def __init__(self, file_label: str, neo4j_code: str | None) -> None:
+        self.file_label = file_label
+        self.neo4j_code = neo4j_code
+        code_suffix = f" ({neo4j_code})" if neo4j_code else ""
+        super().__init__(
+            f"Neo4j failed to load CSV '{file_label}'{code_suffix}. "
+            "URL redacted from logs to avoid exposing CloudFront signatures."
+        )
 
 
 def read_cypher(cypher_dir: Path, filename: str) -> str:
@@ -28,63 +76,88 @@ def local_csv_url(csv_path: Path) -> str:
     return f"file:///{csv_path.name}"
 
 
-def resolve_csv_targets(
+def prepare_csv_sources(
     settings: Settings,
     data_dir: Path,
     nodes_filename: str,
     relationships_pattern: str,
     skip_upload: bool,
-    provider: CloudFrontCsvProvider | None = None,
+    provider: CsvProviderProtocol | None = None,
 ) -> tuple[str | Path, list[str | Path]]:
-    """Return the node and relationship targets to load (local Paths or existing S3 keys)."""
-    if settings.is_local or not skip_upload:
+    """Validate (and upload, when remote) all CSV sources before modifying Neo4j.
+
+    Returning S3 keys instead of signed URLs lets load_graph sign each file right
+    before its LOAD CSV query executes so earlier loads cannot expire later URLs.
+    """
+    if settings.is_local:
         nodes_path = data_dir / nodes_filename
         if not nodes_path.is_file():
             raise FileNotFoundError(f"Nodes CSV not found: {nodes_path}")
         rel_paths = sorted(data_dir.glob(relationships_pattern))
+        if not rel_paths:
+            raise FileNotFoundError(
+                f"No relationship CSVs matching '{relationships_pattern}' found in {data_dir}"
+            )
         return nodes_path, list(rel_paths)
 
-    assert provider is not None
-    nodes_key = provider.s3_key_for(nodes_filename)
-    rel_keys = provider.list_s3_csv_keys(relationships_pattern)
+    if provider is None:
+        raise ValueError("A CloudFrontCsvProvider is required for non-local environments.")
+
+    # Resolve and cache the CloudFront distribution domain before modifying Neo4j.
+    provider.get_distribution_domain()
+
+    if skip_upload:
+        nodes_key = provider.s3_key_for(nodes_filename)
+        provider.ensure_object_exists(nodes_key)
+        rel_keys = provider.list_s3_csv_keys(relationships_pattern)
+        if not rel_keys:
+            raise FileNotFoundError(
+                f"No S3 relationship CSVs matching '{relationships_pattern}' "
+                f"under prefix '{settings.s3_prefix}/'"
+            )
+        return nodes_key, list(rel_keys)
+
+    nodes_path = data_dir / nodes_filename
+    if not nodes_path.is_file():
+        raise FileNotFoundError(f"Nodes CSV not found: {nodes_path}")
+    rel_paths = sorted(data_dir.glob(relationships_pattern))
+    if not rel_paths:
+        raise FileNotFoundError(
+            f"No relationship CSVs matching '{relationships_pattern}' found in {data_dir}"
+        )
+
+    nodes_key = provider.upload_csv(nodes_path)
+    rel_keys = [provider.upload_csv(p) for p in rel_paths]
     return nodes_key, list(rel_keys)
 
 
-def get_csv_url(
-    target: str | Path,
+def _sign_or_resolve_url(
+    source: str | Path,
     settings: Settings,
-    skip_upload: bool,
-    provider: CloudFrontCsvProvider | None = None,
+    provider: CsvProviderProtocol | None,
 ) -> tuple[str, str]:
-    """Return (log_safe_label, csv_url) right before Neo4j executes LOAD CSV.
-
-    Signing per file right before its query runs ensures each file gets a fresh
-    expiry window even if earlier CSV loads take several minutes.
-    """
     if settings.is_local:
-        assert isinstance(target, Path)
-        return target.name, local_csv_url(target)
+        if not isinstance(source, Path):
+            raise TypeError(f"Expected local Path, got {type(source).__name__}")
+        return source.name, local_csv_url(source)
 
-    assert provider is not None
-    if skip_upload:
-        assert isinstance(target, str)
-        return target, provider.sign_s3_key(target)
-
-    assert isinstance(target, Path)
-    key = provider.upload_csv(target)
-    return key, provider.sign_s3_key(key)
+    if provider is None:
+        raise ValueError("A CloudFrontCsvProvider is required for non-local environments.")
+    if not isinstance(source, str):
+        raise TypeError(f"Expected S3 key string, got {type(source).__name__}")
+    return source, provider.sign_s3_key(source)
 
 
 def load_graph(
-    session: Any,
+    session: Neo4jSessionProtocol,
     settings: Settings,
     cypher_dir: Path,
-    nodes_target: str | Path,
-    relationship_targets: list[str | Path],
-    skip_upload: bool = False,
-    provider: CloudFrontCsvProvider | None = None,
+    nodes_source: str | Path,
+    relationship_sources: list[str | Path],
+    provider: CsvProviderProtocol | None = None,
     min_confidence: int = 80,
-    node_kinds: tuple[str, ...] = DEFAULT_NODE_KINDS,
+    allowed_kinds: tuple[str, ...] = ALLOWED_NODE_KINDS,
+    allowed_relationships: tuple[str, ...] = ALLOWED_RELATIONSHIPS,
 ) -> None:
     """Initialize constraints, clear the target env, and bulk-load nodes and relationships.
 
@@ -95,30 +168,53 @@ def load_graph(
     session.run(read_cypher(cypher_dir, "01_init_constraints.cypher")).consume()
 
     logger.info("Clearing existing graph data for env '%s'", settings.graph_env)
-    session.run(
+    del_summary = session.run(
         read_cypher(cypher_dir, "02_delete_env.cypher"),
         env=settings.graph_env,
-        kinds=list(node_kinds),
     ).consume()
+    logger.info(
+        "Deleted %d existing nodes in env '%s'",
+        del_summary.counters.nodes_deleted,
+        settings.graph_env,
+    )
 
-    nodes_label, nodes_url = get_csv_url(nodes_target, settings, skip_upload, provider)
+    nodes_label, nodes_url = _sign_or_resolve_url(nodes_source, settings, provider)
     logger.info("Loading nodes from %s into env '%s'", nodes_label, settings.graph_env)
-    session.run(
-        read_cypher(cypher_dir, "03_load_nodes.cypher"),
-        csv_url=nodes_url,
-        env=settings.graph_env,
-    ).consume()
+    try:
+        nodes_summary = session.run(
+            read_cypher(cypher_dir, "03_load_nodes.cypher"),
+            csv_url=nodes_url,
+            env=settings.graph_env,
+            allowed_kinds=list(allowed_kinds),
+        ).consume()
+    except Neo4jError as err:
+        # Drop the original traceback because Neo4j includes the full signed CSV URL in errors.
+        raise GraphLoadError(nodes_label, err.code) from None
+    logger.info(
+        "Loaded %d nodes from %s",
+        nodes_summary.counters.nodes_created,
+        nodes_label,
+    )
 
     rel_cypher = read_cypher(cypher_dir, "04_load_relationships.cypher")
-    for rel_target in relationship_targets:
-        rel_label, rel_url = get_csv_url(rel_target, settings, skip_upload, provider)
+    for rel_source in relationship_sources:
+        rel_label, rel_url = _sign_or_resolve_url(rel_source, settings, provider)
         logger.info("Loading relationships from %s into env '%s'", rel_label, settings.graph_env)
-        session.run(
-            rel_cypher,
-            csv_url=rel_url,
-            env=settings.graph_env,
-            min_confidence=min_confidence,
-        ).consume()
+        try:
+            rel_summary = session.run(
+                rel_cypher,
+                csv_url=rel_url,
+                env=settings.graph_env,
+                min_confidence=min_confidence,
+                allowed_relationships=list(allowed_relationships),
+            ).consume()
+        except Neo4jError as err:
+            raise GraphLoadError(rel_label, err.code) from None
+        logger.info(
+            "Loaded %d relationships from %s",
+            rel_summary.counters.relationships_created,
+            rel_label,
+        )
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -179,14 +275,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.yes:
         reply = input(
-            f"Replace env '{settings.graph_env}' in {settings.neo4j_uri}? (Y/n): "
+            f"Replace env '{settings.graph_env}' in {settings.neo4j_uri}? (y/N): "
         ).strip()
-        if reply != "Y":
+        if reply.lower() not in ("y", "yes"):
             logger.info("Aborted.")
             return 0
 
     provider = None if settings.is_local else CloudFrontCsvProvider(settings)
-    nodes_target, relationship_targets = resolve_csv_targets(
+    nodes_source, relationship_sources = prepare_csv_sources(
         settings=settings,
         data_dir=args.data_dir,
         nodes_filename=args.nodes_file,
@@ -195,26 +291,22 @@ def main(argv: list[str] | None = None) -> int:
         provider=provider,
     )
 
-    driver = GraphDatabase.driver(
+    with GraphDatabase.driver(
         settings.neo4j_uri,
         auth=(settings.neo4j_username, settings.neo4j_password),
         max_connection_lifetime=600,
-    )
-    try:
+    ) as driver:
         driver.verify_connectivity()
         with driver.session(database=settings.neo4j_database) as session:
             load_graph(
                 session=session,
                 settings=settings,
                 cypher_dir=args.cypher_dir,
-                nodes_target=nodes_target,
-                relationship_targets=relationship_targets,
-                skip_upload=args.skip_upload,
+                nodes_source=nodes_source,
+                relationship_sources=relationship_sources,
                 provider=provider,
                 min_confidence=args.min_confidence,
             )
-    finally:
-        driver.close()
 
     logger.info("Done loading env '%s'.", settings.graph_env)
     return 0

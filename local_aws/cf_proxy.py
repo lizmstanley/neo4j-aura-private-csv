@@ -1,5 +1,5 @@
 """Minimal HTTP proxy that verifies CloudFront canned-policy RSA-SHA1 signed URLs
-and streams objects from a local S3 endpoint (e.g. LocalStack).
+and fetches objects from a local S3 endpoint (for example, Moto).
 
 Used only by the optional `local-aws` Docker Compose profile to test the signed-URL
 flow end-to-end against local Neo4j without an AWS account.
@@ -8,23 +8,30 @@ flow end-to-end against local Neo4j without an AWS account.
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import logging
 import os
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
-from urllib.parse import parse_qs, urlparse
+from typing import Any, Protocol
+from urllib.parse import parse_qs, unquote, urlparse
 
 import boto3
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
+
+
+class S3ProxyClientProtocol(Protocol):
+    def head_bucket(self, **kwargs: Any) -> dict[str, Any]: ...
+    def create_bucket(self, **kwargs: Any) -> dict[str, Any]: ...
+    def get_object(self, **kwargs: Any) -> dict[str, Any]: ...
 
 
 def decode_cloudfront_b64(encoded: str) -> bytes:
@@ -76,7 +83,8 @@ def verify_canned_signed_url(
 
     try:
         signature_bytes = decode_cloudfront_b64(signature_raw)
-        public_key.verify(signature_bytes, policy, padding.PKCS1v15(), hashes.SHA1())
+        # CloudFront canned signed URLs require RSA PKCS#1 v1.5 with SHA-1.
+        public_key.verify(signature_bytes, policy, padding.PKCS1v15(), hashes.SHA1())  # noqa: S303
     except (InvalidSignature, ValueError):
         return False, "Invalid signature"
 
@@ -93,7 +101,7 @@ def load_public_key(path: Path) -> rsa.RSAPublicKey:
 def make_handler(
     public_key: rsa.RSAPublicKey,
     expected_key_pair_id: str,
-    s3_client: Any,
+    s3_client: S3ProxyClientProtocol,
     bucket: str,
     public_origin: str | None = None,
     public_scheme: str = "http",
@@ -113,10 +121,11 @@ def make_handler(
                 self.wfile.write(f"Forbidden: {reason}\n".encode())
                 return
 
-            s3_key = urlparse(self.path).path.lstrip("/")
+            s3_key = unquote(urlparse(self.path).path.lstrip("/"))
             try:
                 obj = s3_client.get_object(Bucket=bucket, Key=s3_key)
-                body = obj["Body"].read()
+                with contextlib.closing(obj["Body"]) as stream:
+                    body: bytes = stream.read()
             except ClientError as exc:
                 code = exc.response.get("Error", {}).get("Code", "")
                 status = 404 if code in ("NoSuchKey", "404") else 502
@@ -139,7 +148,12 @@ def make_handler(
     return CloudFrontProxyHandler
 
 
-def ensure_bucket(s3_client: Any, bucket: str, retries: int = 15) -> None:
+def ensure_bucket(
+    s3_client: S3ProxyClientProtocol,
+    bucket: str,
+    region: str = "us-east-1",
+    retries: int = 15,
+) -> None:
     """Create the private S3 bucket in the local S3 emulator if it does not exist."""
     for attempt in range(retries):
         try:
@@ -148,11 +162,14 @@ def ensure_bucket(s3_client: Any, bucket: str, retries: int = 15) -> None:
         except ClientError as exc:
             code = exc.response.get("Error", {}).get("Code", "")
             if code in ("404", "NoSuchBucket"):
-                s3_client.create_bucket(Bucket=bucket)
-                logger.info("Created local S3 bucket '%s'", bucket)
+                create_kwargs: dict[str, Any] = {"Bucket": bucket}
+                if region != "us-east-1":
+                    create_kwargs["CreateBucketConfiguration"] = {"LocationConstraint": region}
+                s3_client.create_bucket(**create_kwargs)
+                logger.info("Created local S3 bucket '%s' (%s)", bucket, region)
                 return
             raise
-        except Exception:
+        except (BotoCoreError, OSError):
             if attempt == retries - 1:
                 raise
             time.sleep(1)
@@ -164,23 +181,24 @@ def main() -> None:
     key_pair_id = os.environ["NEO4J_CLOUDFRONT_PUBLIC_KEY_ID"]
     public_key_path = Path(os.environ["CF_PUBLIC_KEY_PATH"])
     s3_endpoint = os.environ["S3_ENDPOINT_URL"]
-    region = os.getenv("AWS_DEFAULT_REGION", "us-east-1")
+    region = os.getenv("AWS_DEFAULT_REGION", "").strip() or "us-east-1"
 
     public_key = load_public_key(public_key_path)
-    s3 = boto3.client(
+    s3: S3ProxyClientProtocol = boto3.client(
         "s3",
         endpoint_url=s3_endpoint,
         region_name=region,
         aws_access_key_id=os.getenv("AWS_ACCESS_KEY_ID", "test"),
         aws_secret_access_key=os.getenv("AWS_SECRET_ACCESS_KEY", "test"),
     )
-    ensure_bucket(s3, bucket)
+    ensure_bucket(s3, bucket, region=region)
 
     public_origin = os.getenv("CF_PUBLIC_ORIGIN") or None
     handler = make_handler(public_key, key_pair_id, s3, bucket, public_origin=public_origin)
-    server = ThreadingHTTPServer(("0.0.0.0", port), handler)
-    logger.info("Local CloudFront proxy listening on :%d for bucket '%s'", port, bucket)
-    server.serve_forever()
+    # Bind all interfaces inside the Docker container so Neo4j on the compose network can reach it.
+    with ThreadingHTTPServer(("0.0.0.0", port), handler) as server:  # noqa: S104
+        logger.info("Local CloudFront proxy listening on :%d for bucket '%s'", port, bucket)
+        server.serve_forever()
 
 
 if __name__ == "__main__":

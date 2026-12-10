@@ -1,6 +1,5 @@
-// Splitting deletes by kind in batched transactions avoids hanging on large graphs.
-UNWIND $kinds AS kind
-MATCH (e:BirdEntity {env: $env, kind: kind})
+// Delete every BirdEntity in the target env in batched transactions.
+MATCH (e:BirdEntity {env: $env})
 CALL (e) {
     DETACH DELETE e
 } IN TRANSACTIONS OF 1000 ROWS

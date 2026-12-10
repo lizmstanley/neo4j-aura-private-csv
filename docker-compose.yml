@@ -13,13 +13,13 @@ services:
     volumes:
       - neo4j-data:/data
       # Bind-mount CSVs read-only so local edits take effect without rebuilding an image.
-      - ./data:/import:ro
+      - "${NEO4J_IMPORT_DIR:-./data}:/import:ro"
 
   # Optional local AWS stack (start with: docker compose --profile local-aws up -d)
   # Lets you exercise the S3 upload + CloudFront signed URL flow locally without AWS.
   local-s3:
     profiles: ["local-aws"]
-    image: motoserver/moto:latest
+    image: "${MOTO_IMAGE:-motoserver/moto:5.1.2}"
     container_name: neo4j-aura-private-csv-s3
     ports:
       - "${LOCAL_S3_PORT:-5000}:5000"
