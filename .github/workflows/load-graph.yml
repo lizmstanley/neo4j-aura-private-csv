@@ -1,0 +1,100 @@
+name: Load Neo4j Aura Graph
+
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        description: Target graph environment namespace
+        type: choice
+        required: true
+        default: dev
+        options:
+          - dev
+          - staging
+          - prod
+      skip_upload:
+        description: Sign CSVs already stored in S3 instead of uploading from this repo
+        type: boolean
+        required: false
+        default: false
+      min_confidence:
+        description: Minimum confidence score for relationship rows
+        type: string
+        required: false
+        default: "80"
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: neo4j-load-${{ inputs.env }}
+  cancel-in-progress: false
+
+jobs:
+  load-graph:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.env }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Configure AWS credentials (OIDC)
+        # Skip OIDC when testing locally with nektos/act.
+        if: ${{ !env.ACT }}
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_DEFAULT_REGION }}
+
+      - name: Configure local AWS credentials (act only)
+        if: ${{ env.ACT }}
+        env:
+          LOCAL_AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          LOCAL_AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          LOCAL_AWS_ENDPOINT_URL: ${{ vars.AWS_ENDPOINT_URL }}
+        run: |
+          echo "AWS_ACCESS_KEY_ID=${LOCAL_AWS_ACCESS_KEY_ID:-test}" >> "$GITHUB_ENV"
+          echo "AWS_SECRET_ACCESS_KEY=${LOCAL_AWS_SECRET_ACCESS_KEY:-test}" >> "$GITHUB_ENV"
+          if [ -n "$LOCAL_AWS_ENDPOINT_URL" ]; then
+            echo "AWS_ENDPOINT_URL=${LOCAL_AWS_ENDPOINT_URL}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Write CloudFront signing key
+        env:
+          CLOUDFRONT_PRIVATE_KEY: ${{ secrets.NEO4J_CLOUDFRONT_PRIVATE_KEY }}
+        run: |
+          install -m 600 /dev/null "$RUNNER_TEMP/cf-private.pem"
+          printf '%s\n' "$CLOUDFRONT_PRIVATE_KEY" > "$RUNNER_TEMP/cf-private.pem"
+
+      - name: Load CSV data into Neo4j Aura
+        env:
+          NEO4J_GRAPH_ENV: ${{ inputs.env }}
+          NEO4J_URI: ${{ secrets.NEO4J_URI }}
+          NEO4J_USERNAME: ${{ secrets.NEO4J_USERNAME }}
+          NEO4J_PASSWORD: ${{ secrets.NEO4J_PASSWORD }}
+          NEO4J_DATABASE: ${{ vars.NEO4J_DATABASE || 'neo4j' }}
+          AWS_DEFAULT_REGION: ${{ vars.AWS_DEFAULT_REGION }}
+          NEO4J_S3_BUCKET: ${{ vars.NEO4J_S3_BUCKET }}
+          NEO4J_CLOUDFRONT_PUBLIC_KEY_ID: ${{ secrets.NEO4J_CLOUDFRONT_PUBLIC_KEY_ID }}
+          NEO4J_CLOUDFRONT_DOMAIN: ${{ vars.NEO4J_CLOUDFRONT_DOMAIN }}
+          NEO4J_CLOUDFRONT_PRIVATE_KEY_PATH: ${{ runner.temp }}/cf-private.pem
+          MIN_CONFIDENCE: ${{ inputs.min_confidence }}
+          SKIP_UPLOAD: ${{ inputs.skip_upload }}
+        run: |
+          args=(--yes --min-confidence "$MIN_CONFIDENCE")
+          if [ "$SKIP_UPLOAD" = "true" ]; then
+            args+=(--skip-upload)
+          fi
+          uv run load-graph "${args[@]}"
+
+      - name: Remove CloudFront signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/cf-private.pem"

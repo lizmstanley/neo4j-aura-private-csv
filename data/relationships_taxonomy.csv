@@ -1,0 +1,15 @@
+from_id,from_kind,relationship,to_id,to_kind,source,confidence,note
+hn-grjay,HistoricalName,RENAMED_TO,sp-cajay,Species,aos,100,Reverted to Canada Jay in 2018
+hn-blgoo,HistoricalName,LUMPED_INTO,sp-snogo,Species,aos,100,Dark morph of Snow Goose
+hn-dhawk,HistoricalName,RENAMED_TO,sp-pefal,Species,aos,100,
+hn-oldsq,HistoricalName,RENAMED_TO,sp-ltduc,Species,aos,100,Renamed in 2000
+hn-sphwk,HistoricalName,RENAMED_TO,sp-amkes,Species,aos,100,
+hn-pghwk,HistoricalName,RENAMED_TO,sp-merli,Species,aos,100,
+hn-mshwk,HistoricalName,RENAMED_TO,sp-nohar,Species,aos,100,
+sp-cajay,Species,IN_FAMILY,fam-corvidae,Family,aos,100,
+sp-snogo,Species,IN_FAMILY,fam-anatidae,Family,aos,100,
+sp-ltduc,Species,IN_FAMILY,fam-anatidae,Family,aos,100,
+sp-pefal,Species,IN_FAMILY,fam-falconidae,Family,aos,100,
+sp-amkes,Species,IN_FAMILY,fam-falconidae,Family,aos,100,
+sp-merli,Species,IN_FAMILY,fam-falconidae,Family,aos,100,
+sp-nohar,Species,IN_FAMILY,fam-accipitridae,Family,aos,100,

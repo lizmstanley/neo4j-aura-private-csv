@@ -1,0 +1,9 @@
+from_id,from_kind,relationship,to_id,to_kind,source,confidence,note
+sp-cajay,Species,FOUND_IN,reg-boreal,Region,field-guide,100,Year-round resident
+sp-snogo,Species,FOUND_IN,reg-wetlands,Region,field-guide,100,Migration and tundra breeding
+sp-ltduc,Species,FOUND_IN,reg-wetlands,Region,field-guide,100,Open water and Arctic tundra
+sp-pefal,Species,FOUND_IN,reg-open,Region,field-guide,95,Cliffs and urban ledges
+sp-amkes,Species,FOUND_IN,reg-open,Region,field-guide,100,
+sp-merli,Species,FOUND_IN,reg-boreal,Region,field-guide,95,
+sp-nohar,Species,FOUND_IN,reg-open,Region,field-guide,100,Marshes and grasslands
+sp-cajay,Species,FOUND_IN,reg-open,Region,inferred,60,Low-confidence example filtered out by default

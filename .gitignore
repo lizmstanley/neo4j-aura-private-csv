@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.env
+*.pem
+local_aws/keys/
+dist/
+build/
+*.egg-info/

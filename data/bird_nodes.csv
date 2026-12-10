@@ -1,0 +1,22 @@
+id,kind,name
+sp-cajay,Species,Canada Jay
+sp-snogo,Species,Snow Goose
+sp-pefal,Species,Peregrine Falcon
+sp-ltduc,Species,Long-tailed Duck
+sp-amkes,Species,American Kestrel
+sp-merli,Species,Merlin
+sp-nohar,Species,Northern Harrier
+hn-grjay,HistoricalName,Gray Jay
+hn-blgoo,HistoricalName,Blue Goose
+hn-dhawk,HistoricalName,Duck Hawk
+hn-oldsq,HistoricalName,Oldsquaw
+hn-sphwk,HistoricalName,Sparrow Hawk
+hn-pghwk,HistoricalName,Pigeon Hawk
+hn-mshwk,HistoricalName,Marsh Hawk
+fam-corvidae,Family,Corvidae
+fam-anatidae,Family,Anatidae
+fam-falconidae,Family,Falconidae
+fam-accipitridae,Family,Accipitridae
+reg-boreal,Region,Boreal Forest
+reg-wetlands,Region,Northern Wetlands
+reg-open,Region,Open Country
